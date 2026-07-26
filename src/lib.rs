@@ -1,0 +1,300 @@
+//! Markdown parser plugin — full-parse mode on the tree-sitter-md BLOCK grammar (issue
+//! #44). The block grammar alone covers the review-relevant structure: sections (heading +
+//! body), fenced code blocks with their info string, lists, block quotes, tables. Inline
+//! spans are left as raw `inline` leaves whose text becomes the heading / paragraph label,
+//! which is enough for semantic identity without the second inline pass.
+
+use intentdiff_plugin_sdk::{
+    cst::CstNode,
+    ts_convert::{convert_semantic, node_to_cst},
+    tree::{SemanticNode, SemanticNodeBuilder},
+};
+
+wit_bindgen::generate!({
+    path: "wit/plugin.wit",
+    world: "parser-plugin",
+});
+
+use crate::exports::intentdiff::plugin::parser::ExamplePair;
+use crate::exports::intentdiff::plugin::parser::Guest;
+use crate::exports::intentdiff::plugin::parser::LanguageInfoRecord;
+use crate::exports::intentdiff::plugin::parser::ParserMode;
+
+const LANGUAGE_ID: &str = "markdown";
+const PLUGIN_METADATA: &str = include_str!("../plugin_metadata.info");
+
+const DEFAULT_OLD: &str = "# Title\n\nIntro paragraph.\n\n## Usage\n\nRun the tool.\n";
+const DEFAULT_NEW: &str =
+    "# Title\n\nIntro paragraph.\n\n## Usage\n\nRun the tool with flags.\n\n## License\n\nMIT.\n";
+
+// Block-grammar node types that carry review meaning. Markers, delimiters and whitespace
+// are dropped (they are not in this list and have no semantic children).
+const SEMANTIC_TYPES: &[&str] = &[
+    "document",
+    "section",
+    "atx_heading",
+    "setext_heading",
+    "paragraph",
+    "fenced_code_block",
+    "indented_code_block",
+    "html_block",
+    "list",
+    "list_item",
+    "block_quote",
+    "pipe_table",
+    "pipe_table_row",
+    "thematic_break",
+    "link_reference_definition",
+    "block_continuation",
+];
+
+fn is_semantic(node_type: &str) -> bool {
+    SEMANTIC_TYPES.contains(&node_type)
+}
+
+fn language_info_for(ids: Vec<String>) -> Vec<LanguageInfoRecord> {
+    let metadata = intentdiff_plugin_sdk::metadata::parse_plugin_metadata(PLUGIN_METADATA);
+    ids.into_iter()
+        .map(|language_id| {
+            let info = metadata.language_or_default(&language_id);
+            LanguageInfoRecord {
+                language_id: info.language_id,
+                language_name: info.language_name,
+                language_short_name: info.language_short_name,
+                monaco_language: info.monaco_language,
+                default_filename: info.default_filename,
+                language_file_extensions: info.language_file_extensions,
+                author: metadata.author().to_string(),
+                plugin_version: metadata.plugin_version().to_string(),
+                last_updated: metadata.last_updated().to_string(),
+            }
+        })
+        .collect()
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit(|ch| ch == '/' || ch == '\\')
+        .next()
+        .unwrap_or(path)
+}
+
+const MARKDOWN_EXTENSIONS: &[&str] = &[".md", ".markdown", ".mdown", ".mkd", ".mkdn"];
+
+fn detect_language_impl(filename: &str, _content: &str) -> String {
+    let name = basename(filename).to_lowercase();
+    if MARKDOWN_EXTENSIONS.iter().any(|ext| name.ends_with(ext)) {
+        LANGUAGE_ID.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// The human name of a heading / paragraph / list item: the text of its `inline` content
+/// node. The block grammar leaves inline spans as `inline` leaves; markers like `#`, `=`
+/// and list bullets are SEPARATE leaves, so we must target `inline` specifically rather
+/// than the first leaf (which would be the marker). Truncated so a long paragraph does not
+/// become an unwieldy label.
+fn inline_text(node: &CstNode) -> Option<String> {
+    fn find_inline(node: &CstNode) -> Option<String> {
+        if node.node_type == "inline" {
+            let text = node.text_or_empty().trim();
+            if !text.is_empty() {
+                return Some(text.chars().take(120).collect());
+            }
+        }
+        for child in &node.children {
+            if let Some(text) = find_inline(child) {
+                return Some(text);
+            }
+        }
+        None
+    }
+    if let Some(text) = find_inline(node) {
+        return Some(text);
+    }
+    // Fallback: first leaf that is not a pure marker run (`#`, `=`, `-`, `*`, `+`, `>`).
+    fn first_content_leaf(node: &CstNode) -> Option<String> {
+        if node.is_leaf() {
+            let text = node.text_or_empty().trim();
+            let is_marker = !text.is_empty()
+                && text
+                    .chars()
+                    .all(|c| matches!(c, '#' | '=' | '-' | '*' | '+' | '>'));
+            if !text.is_empty() && !is_marker {
+                return Some(text.chars().take(120).collect());
+            }
+        }
+        for child in &node.children {
+            if let Some(text) = first_content_leaf(child) {
+                return Some(text);
+            }
+        }
+        None
+    }
+    first_content_leaf(node)
+}
+
+fn label_for(node: &CstNode) -> String {
+    if node.is_leaf() {
+        return node.text_or_empty().trim().chars().take(120).collect();
+    }
+    match node.node_type.as_str() {
+        // A section is identified by its heading text — the identity the #36 stage wants.
+        "section" => {
+            for child in &node.children {
+                if child.node_type == "atx_heading" || child.node_type == "setext_heading" {
+                    if let Some(text) = inline_text(child) {
+                        return text;
+                    }
+                }
+            }
+            LANGUAGE_ID.to_string()
+        }
+        "atx_heading" | "setext_heading" | "paragraph" | "list_item" | "block_quote" => {
+            inline_text(node).unwrap_or_else(|| node.node_type.clone())
+        }
+        // Info string (the fence language) names a code block; falls back to "code".
+        "fenced_code_block" => {
+            for child in &node.children {
+                if child.node_type == "info_string" {
+                    let text = child.text_or_empty().trim();
+                    if !text.is_empty() {
+                        return format!("code:{}", text.chars().take(40).collect::<String>());
+                    }
+                }
+            }
+            "code".to_string()
+        }
+        _ => node.node_type.clone(),
+    }
+}
+
+fn parse_source(source: &str) -> Result<CstNode, String> {
+    let mut parser = tree_sitter::Parser::new();
+    let lang = tree_sitter_md_025::LANGUAGE.into();
+    parser
+        .set_language(&lang)
+        .map_err(|_| "Failed to load markdown block grammar".to_string())?;
+    let tree = parser
+        .parse(source, None)
+        .ok_or_else(|| "tree-sitter failed to parse markdown".to_string())?;
+    Ok(node_to_cst(tree.root_node(), source.as_bytes()))
+}
+
+fn process_impl(source: &str) -> String {
+    let cst = match parse_source(source) {
+        Ok(cst) => cst,
+        Err(err) => return format!(r#"{{"error":"{}"}}"#, err),
+    };
+    let mut memo = std::collections::HashMap::new();
+    let node = convert_semantic(&cst, "0", &mut memo, &is_semantic, &label_for).unwrap_or_else(|| {
+        SemanticNodeBuilder::new("0", "document", LANGUAGE_ID, 0, 0, 0, 0, "0").build()
+    });
+    match serde_json::to_string(&node) {
+        Ok(serialized) => serialized,
+        Err(err) => format!(r#"{{"error":"Serialisation error: {}"}}"#, err),
+    }
+}
+
+struct MarkdownParser;
+
+impl Guest for MarkdownParser {
+    fn get_parser_mode() -> ParserMode {
+        ParserMode::FullParse
+    }
+
+    fn grammar_id() -> String {
+        LANGUAGE_ID.to_string()
+    }
+
+    fn detect_language(filename: String, content: String) -> String {
+        detect_language_impl(&filename, &content)
+    }
+
+    fn preprocess_source(source: String) -> String {
+        source
+    }
+
+    fn example(_language: String) -> ExamplePair {
+        ExamplePair {
+            old: DEFAULT_OLD.to_string(),
+            new: DEFAULT_NEW.to_string(),
+        }
+    }
+
+    fn process(input: String, _language: String, _filename: String) -> String {
+        process_impl(&input)
+    }
+
+    fn trivia_node_types() -> Vec<String> {
+        vec![]
+    }
+
+    fn language_ids() -> Vec<String> {
+        vec![LANGUAGE_ID.to_string()]
+    }
+
+    fn language_info() -> Vec<LanguageInfoRecord> {
+        language_info_for(Self::language_ids())
+    }
+
+    fn priority() -> i32 {
+        5
+    }
+}
+
+export!(MarkdownParser);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels_by_type(node: &SemanticNode, node_type: &str, out: &mut Vec<String>) {
+        if node.node_type == node_type {
+            out.push(node.label.clone());
+        }
+        for child in &node.children {
+            labels_by_type(child, node_type, out);
+        }
+    }
+
+    #[test]
+    fn parser_mode_is_full_parse() {
+        assert_eq!(MarkdownParser::get_parser_mode(), ParserMode::FullParse);
+    }
+
+    #[test]
+    fn detects_markdown_extensions() {
+        assert_eq!(detect_language_impl("README.md", ""), LANGUAGE_ID);
+        assert_eq!(detect_language_impl("docs/guide.markdown", ""), LANGUAGE_ID);
+        assert_eq!(detect_language_impl("main.rs", ""), "");
+    }
+
+    #[test]
+    fn process_returns_valid_json_with_sections() {
+        let parsed = process_impl(DEFAULT_NEW);
+        intentdiff_plugin_sdk::testing::assert_valid_json(&parsed, LANGUAGE_ID);
+        let root: SemanticNode = serde_json::from_str(&parsed).unwrap();
+        let mut sections = Vec::new();
+        labels_by_type(&root, "section", &mut sections);
+        assert!(sections.contains(&"Title".to_string()), "sections: {sections:?}");
+        assert!(sections.contains(&"Usage".to_string()), "sections: {sections:?}");
+        assert!(sections.contains(&"License".to_string()), "sections: {sections:?}");
+    }
+
+    #[test]
+    fn fenced_code_block_labels_with_its_language() {
+        let parsed = process_impl("# T\n\n```rust\nfn main() {}\n```\n");
+        let root: SemanticNode = serde_json::from_str(&parsed).unwrap();
+        let mut fences = Vec::new();
+        labels_by_type(&root, "fenced_code_block", &mut fences);
+        assert_eq!(fences, vec!["code:rust".to_string()]);
+    }
+
+    #[test]
+    fn adding_a_section_changes_the_root_hash() {
+        let old: SemanticNode = serde_json::from_str(&process_impl(DEFAULT_OLD)).unwrap();
+        let new: SemanticNode = serde_json::from_str(&process_impl(DEFAULT_NEW)).unwrap();
+        assert_ne!(old.structural_hash, new.structural_hash);
+    }
+}
