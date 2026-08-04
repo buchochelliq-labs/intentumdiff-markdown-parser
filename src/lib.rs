@@ -4,7 +4,7 @@
 //! spans are left as raw `inline` leaves whose text becomes the heading / paragraph label,
 //! which is enough for semantic identity without the second inline pass.
 
-use intentumdiff_plugin_sdk::{
+use intentdiff_plugin_sdk::{
     cst::CstNode,
     ts_convert::{convert_semantic, node_to_cst},
     tree::{SemanticNode, SemanticNodeBuilder},
@@ -15,10 +15,10 @@ wit_bindgen::generate!({
     world: "parser-plugin",
 });
 
-use crate::exports::intentumdiff::plugin::parser::ExamplePair;
-use crate::exports::intentumdiff::plugin::parser::Guest;
-use crate::exports::intentumdiff::plugin::parser::LanguageInfoRecord;
-use crate::exports::intentumdiff::plugin::parser::ParserMode;
+use crate::exports::intentdiff::plugin::parser::ExamplePair;
+use crate::exports::intentdiff::plugin::parser::Guest;
+use crate::exports::intentdiff::plugin::parser::LanguageInfoRecord;
+use crate::exports::intentdiff::plugin::parser::ParserMode;
 
 const LANGUAGE_ID: &str = "markdown";
 const PLUGIN_METADATA: &str = include_str!("../plugin_metadata.info");
@@ -53,7 +53,7 @@ fn is_semantic(node_type: &str) -> bool {
 }
 
 fn language_info_for(ids: Vec<String>) -> Vec<LanguageInfoRecord> {
-    let metadata = intentumdiff_plugin_sdk::metadata::parse_plugin_metadata(PLUGIN_METADATA);
+    let metadata = intentdiff_plugin_sdk::metadata::parse_plugin_metadata(PLUGIN_METADATA);
     ids.into_iter()
         .map(|language_id| {
             let info = metadata.language_or_default(&language_id);
@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn process_returns_valid_json_with_sections() {
         let parsed = process_impl(DEFAULT_NEW);
-        intentumdiff_plugin_sdk::testing::assert_valid_json(&parsed, LANGUAGE_ID);
+        intentdiff_plugin_sdk::testing::assert_valid_json(&parsed, LANGUAGE_ID);
         let root: SemanticNode = serde_json::from_str(&parsed).unwrap();
         let mut sections = Vec::new();
         labels_by_type(&root, "section", &mut sections);
