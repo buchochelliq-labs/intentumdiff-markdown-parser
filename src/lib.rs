@@ -44,12 +44,22 @@ const SEMANTIC_TYPES: &[&str] = &[
     "pipe_table",
     "pipe_table_row",
     "thematic_break",
+    // Front matter. tree-sitter-md enables its YAML (`---`) and TOML (`+++`) metadata
+    // extensions by default; leaving them out of this list dropped the block, and every
+    // edit inside it was reported as style-only (#4).
+    "minus_metadata",
+    "plus_metadata",
     "link_reference_definition",
     "block_continuation",
 ];
 
 fn is_semantic(node_type: &str) -> bool {
     SEMANTIC_TYPES.contains(&node_type)
+}
+
+/// Front-matter blocks recognised by the grammar's default metadata extensions.
+fn is_metadata(node_type: &str) -> bool {
+    matches!(node_type, "minus_metadata" | "plus_metadata")
 }
 
 fn language_info_for(ids: Vec<String>) -> Vec<LanguageInfoRecord> {
@@ -135,6 +145,12 @@ fn inline_text(node: &CstNode) -> Option<String> {
 }
 
 fn label_for(node: &CstNode) -> String {
+    // Front matter (`---` YAML / `+++` TOML at the top of the file) is one opaque leaf. Its
+    // label is the whole block, untruncated: it is the only carrier of the block's content,
+    // so a 120-char cut would hide any edit past that point.
+    if is_metadata(&node.node_type) {
+        return node.text_or_empty().trim().to_string();
+    }
     if node.is_leaf() {
         return node.text_or_empty().trim().chars().take(120).collect();
     }
@@ -289,6 +305,43 @@ mod tests {
         let mut fences = Vec::new();
         labels_by_type(&root, "fenced_code_block", &mut fences);
         assert_eq!(fences, vec!["code:rust".to_string()]);
+    }
+
+    fn top_level(source: &str) -> Vec<(String, String, u32, u32)> {
+        let root: SemanticNode = serde_json::from_str(&process_impl(source)).unwrap();
+        root.children
+            .iter()
+            .map(|n| (n.node_type.clone(), n.label.clone(), n.position.start_line, n.position.end_line))
+            .collect()
+    }
+
+    // buchochelliq-labs/intentumdiff-markdown-parser#4: a leading `---` block is front
+    // matter (the grammar's default YAML metadata extension). It was dropped from the
+    // tree, so `---\nFoo\n---\nBar\n` -> `---\nFoox\n---\nBar\n` was style-only.
+    #[test]
+    fn front_matter_is_kept_and_its_edits_change_the_tree() {
+        let entry = |t: &str, l: &str, s: u32, e: u32| (t.to_string(), l.to_string(), s, e);
+        assert_eq!(
+            top_level("---\nFoo\n---\nBar\n"),
+            vec![
+                entry("minus_metadata", "---\nFoo\n---", 0, 3),
+                entry("section", "markdown", 3, 4),
+            ]
+        );
+        assert_eq!(top_level("---\n---\n"), vec![entry("minus_metadata", "---\n---", 0, 2)]);
+        assert_eq!(
+            top_level("+++\ntitle = \"x\"\n+++\n"),
+            vec![entry("plus_metadata", "+++\ntitle = \"x\"\n+++", 0, 3)]
+        );
+        let old: SemanticNode = serde_json::from_str(&process_impl("---\nFoo\n---\nBar\n")).unwrap();
+        let new: SemanticNode = serde_json::from_str(&process_impl("---\nFoox\n---\nBar\n")).unwrap();
+        assert_ne!(old.children[0].label, new.children[0].label);
+        assert_ne!(old.children[0].structural_hash, new.children[0].structural_hash);
+        // The label is the whole block, so an edit past 120 characters still changes it.
+        let long: String = (0..12).map(|i| format!("key{i}: value number {i}\n")).collect();
+        let a = format!("---\n{long}last: one\n---\n# Doc\n");
+        let b = format!("---\n{long}last: two\n---\n# Doc\n");
+        assert_ne!(top_level(&a)[0].1, top_level(&b)[0].1);
     }
 
     #[test]
