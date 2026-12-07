@@ -102,14 +102,14 @@ fn detect_language_impl(filename: &str, _content: &str) -> String {
 /// The human name of a heading / paragraph / list item: the text of its `inline` content
 /// node. The block grammar leaves inline spans as `inline` leaves; markers like `#`, `=`
 /// and list bullets are SEPARATE leaves, so we must target `inline` specifically rather
-/// than the first leaf (which would be the marker). Truncated so a long paragraph does not
-/// become an unwieldy label.
+/// than the first leaf (which would be the marker). Never truncated: core compares labels, so
+/// a cut label hides any edit past the cut (#6). Display layers shorten long labels.
 fn inline_text(node: &CstNode) -> Option<String> {
     fn find_inline(node: &CstNode) -> Option<String> {
         if node.node_type == "inline" {
             let text = node.text_or_empty().trim();
             if !text.is_empty() {
-                return Some(text.chars().take(120).collect());
+                return Some(text.to_string());
             }
         }
         for child in &node.children {
@@ -131,7 +131,7 @@ fn inline_text(node: &CstNode) -> Option<String> {
                     .chars()
                     .all(|c| matches!(c, '#' | '=' | '-' | '*' | '+' | '>'));
             if !text.is_empty() && !is_marker {
-                return Some(text.chars().take(120).collect());
+                return Some(text.to_string());
             }
         }
         for child in &node.children {
@@ -146,13 +146,12 @@ fn inline_text(node: &CstNode) -> Option<String> {
 
 fn label_for(node: &CstNode) -> String {
     // Front matter (`---` YAML / `+++` TOML at the top of the file) is one opaque leaf. Its
-    // label is the whole block, untruncated: it is the only carrier of the block's content,
-    // so a 120-char cut would hide any edit past that point.
+    // label is the whole block: it is the only carrier of the block's content.
     if is_metadata(&node.node_type) {
         return node.text_or_empty().trim().to_string();
     }
     if node.is_leaf() {
-        return node.text_or_empty().trim().chars().take(120).collect();
+        return node.text_or_empty().trim().to_string();
     }
     match node.node_type.as_str() {
         // A section is identified by its heading text — the identity the #36 stage wants.
@@ -175,7 +174,7 @@ fn label_for(node: &CstNode) -> String {
                 if child.node_type == "info_string" {
                     let text = child.text_or_empty().trim();
                     if !text.is_empty() {
-                        return format!("code:{}", text.chars().take(40).collect::<String>());
+                        return format!("code:{text}");
                     }
                 }
             }
@@ -342,6 +341,37 @@ mod tests {
         let a = format!("---\n{long}last: one\n---\n# Doc\n");
         let b = format!("---\n{long}last: two\n---\n# Doc\n");
         assert_ne!(top_level(&a)[0].1, top_level(&b)[0].1);
+    }
+
+    // buchochelliq-labs/intentumdiff-markdown-parser#6: paragraph, heading and list labels
+    // were cut to 120 characters, and core compares labels, so a word changed past that
+    // point was reported as style-only.
+    #[test]
+    fn edits_past_120_characters_change_the_label() {
+        let long = "word ".repeat(40); // 200 characters
+        let cases = [
+            ("paragraph", format!("# T\n\n{long}old end\n"), format!("# T\n\n{long}new end\n")),
+            ("atx_heading", format!("# {long}old end\n"), format!("# {long}new end\n")),
+            ("list_item", format!("- {long}old end\n"), format!("- {long}new end\n")),
+            ("block_quote", format!("> {long}old end\n"), format!("> {long}new end\n")),
+        ];
+        for (node_type, old, new) in cases {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            labels_by_type(&serde_json::from_str(&process_impl(&old)).unwrap(), node_type, &mut a);
+            labels_by_type(&serde_json::from_str(&process_impl(&new)).unwrap(), node_type, &mut b);
+            assert_eq!(a.len(), 1, "{node_type}: {a:?}");
+            assert!(a[0].ends_with("old end"), "{node_type} label is cut: {:?}", a[0]);
+            assert_ne!(a, b, "{node_type}: an edit past 120 characters must change the label");
+        }
+        // The fence language is not cut either.
+        let info = format!("python {}", "x".repeat(60));
+        let mut fences = Vec::new();
+        labels_by_type(
+            &serde_json::from_str(&process_impl(&format!("```{info}\nprint(1)\n```\n"))).unwrap(),
+            "fenced_code_block",
+            &mut fences,
+        );
+        assert_eq!(fences, vec![format!("code:{info}")]);
     }
 
     #[test]
