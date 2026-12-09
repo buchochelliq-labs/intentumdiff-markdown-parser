@@ -264,6 +264,22 @@ export!(MarkdownParser);
 mod tests {
     use super::*;
 
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: process_impl,
+        detect_fn: detect_language_impl,
+        detect_cases: [
+            ("README.md", "", "markdown"),
+            ("docs/GUIDE.MARKDOWN", "", "markdown"),
+            ("notes.txt", "", ""),
+            ("page.mdx", "", ""),
+        ],
+        grammar_id: "markdown",
+        language_ids: ["markdown"],
+        samples: [DEFAULT_OLD, DEFAULT_NEW],
+        exported_grammar_id: MarkdownParser::grammar_id,
+        exported_language_ids: MarkdownParser::language_ids,
+    }
+
     fn labels_by_type(node: &SemanticNode, node_type: &str, out: &mut Vec<String>) {
         if node.node_type == node_type {
             out.push(node.label.clone());
