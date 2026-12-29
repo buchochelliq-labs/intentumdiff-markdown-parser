@@ -42,6 +42,7 @@ const SEMANTIC_TYPES: &[&str] = &[
     "list_item",
     "block_quote",
     "pipe_table",
+    "pipe_table_header",
     "pipe_table_row",
     "thematic_break",
     // Front matter. tree-sitter-md enables its YAML (`---`) and TOML (`+++`) metadata
@@ -144,7 +145,67 @@ fn inline_text(node: &CstNode) -> Option<String> {
     first_content_leaf(node)
 }
 
-fn label_for(node: &CstNode) -> String {
+/// The source of a node with its runs of white space as one space: how the lines of an HTML block
+/// or a definition break is layout.
+fn source_text(node: &CstNode, lines: &[&str]) -> String {
+    let (first, last) = (node.start_line as usize, node.end_line as usize);
+    let mut text = String::new();
+    for row in first..=last {
+        let line = lines.get(row).copied().unwrap_or("");
+        let from = if row == first { node.start_col as usize } else { 0 };
+        let to = if row == last { node.end_col as usize } else { line.len() };
+        text.push_str(line.get(from..to.min(line.len())).unwrap_or(""));
+        text.push(' ');
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Drops the empty nodes that the grammar puts where a line goes on: after a list item, a quote or
+/// an HTML block. A blank line more is no change. In a code block they hold the indent of a line,
+/// which the host reads.
+fn drop_continuations(node: &mut CstNode) {
+    if matches!(node.node_type.as_str(), "fenced_code_block" | "indented_code_block") {
+        return;
+    }
+    node.children.retain(|child| child.node_type != "block_continuation");
+    node.children.iter_mut().for_each(drop_continuations);
+}
+
+fn label_for(node: &CstNode, lines: &[&str]) -> String {
+    match node.node_type.as_str() {
+        // The text of its cells: `Name | Size`. How a row is padded is layout.
+        "pipe_table_header" | "pipe_table_row" => {
+            let cells = node.children.iter().filter(|child| child.node_type == "pipe_table_cell");
+            return cells.map(|cell| source_text(cell, lines)).collect::<Vec<_>>().join(" | ");
+        }
+        "html_block" | "link_reference_definition" => return source_text(node, lines),
+        // `***`, `_ _ _` and `-----` are the same line across the page.
+        "thematic_break" => return "---".to_string(),
+        // The first number of a list is shown on the page. The later ones are not read.
+        "list" => {
+            let first = node.children.first().and_then(|item| item.children.first());
+            let marker = first.map_or("", |marker| marker.text_or_empty()).trim();
+            let number = marker.trim_end_matches(['.', ')']).trim_start_matches('0');
+            return match number {
+                "" if marker.starts_with('0') => "list from 0".to_string(),
+                "1" => "list".to_string(),
+                _ if number.bytes().all(|b| b.is_ascii_digit()) && !number.is_empty() => format!("list from {number}"),
+                _ => "list".to_string(),
+            };
+        }
+        "list_item" => {
+            let text = inline_text(node).unwrap_or_else(|| node.node_type.clone());
+            let has = |kind: &str| node.children.iter().any(|child| child.node_type == kind);
+            return if has("task_list_marker_checked") {
+                format!("[x] {text}")
+            } else if has("task_list_marker_unchecked") {
+                format!("[ ] {text}")
+            } else {
+                text
+            };
+        }
+        _ => {}
+    }
     // Front matter (`---` YAML / `+++` TOML at the top of the file) is one opaque leaf. Its
     // label is the whole block: it is the only carrier of the block's content.
     if is_metadata(&node.node_type) {
@@ -165,7 +226,7 @@ fn label_for(node: &CstNode) -> String {
             }
             LANGUAGE_ID.to_string()
         }
-        "atx_heading" | "setext_heading" | "paragraph" | "list_item" | "block_quote" => {
+        "atx_heading" | "setext_heading" | "paragraph" | "block_quote" => {
             inline_text(node).unwrap_or_else(|| node.node_type.clone())
         }
         // Info string (the fence language) names a code block; falls back to "code".
@@ -201,8 +262,12 @@ fn process_impl(source: &str) -> String {
         Ok(cst) => cst,
         Err(err) => return format!(r#"{{"error":"{}"}}"#, err),
     };
+    let mut cst = cst;
+    drop_continuations(&mut cst);
+    let lines: Vec<&str> = source.split('\n').collect();
+    let label = |node: &CstNode| label_for(node, &lines);
     let mut memo = std::collections::HashMap::new();
-    let node = convert_semantic(&cst, "0", &mut memo, &is_semantic, &label_for).unwrap_or_else(|| {
+    let node = convert_semantic(&cst, "0", &mut memo, &is_semantic, &label).unwrap_or_else(|| {
         SemanticNodeBuilder::new("0", "document", LANGUAGE_ID, 0, 0, 0, 0, "0").build()
     });
     match serde_json::to_string(&node) {
@@ -388,6 +453,61 @@ mod tests {
             &mut fences,
         );
         assert_eq!(fences, vec![format!("code:{info}")]);
+    }
+
+    fn labels(source: &str, node_type: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        labels_by_type(&serde_json::from_str(&process_impl(source)).unwrap(), node_type, &mut out);
+        out
+    }
+
+    /// These nodes were labelled with their own kind, so an edit in one was reviewed as no change.
+    #[test]
+    fn rows_tasks_links_and_html_are_labelled_with_their_text() {
+        let table = "| Name | Size \\| kB |\n|---|:-:|\n| `a` |  1  |\n|| 2 |\n";
+        assert_eq!(labels(table, "pipe_table_header"), ["Name | Size \\| kB"]);
+        assert_eq!(labels(table, "pipe_table_row")[0], "`a` | 1");
+        assert_eq!(labels("a|b\n-|-\nc|d\n", "pipe_table_row"), ["c | d"]);
+        assert_eq!(labels("- [ ] a\n- [X] b\n- c\n", "list_item"), ["[ ] a", "[x] b", "c"]);
+        assert_eq!(labels("[a]: http://b\n  \"c\"\n", "link_reference_definition"), ["[a]: http://b \"c\""]);
+        assert_eq!(labels("<div>\n  <b>x</b>\n</div>\n", "html_block"), ["<div> <b>x</b> </div>"]);
+    }
+
+    #[test]
+    fn a_list_is_labelled_with_a_first_number_other_than_one() {
+        for (source, label) in [
+            ("1. a\n2. b\n", "list"),
+            ("1. a\n1. b\n", "list"),
+            ("3. a\n4. b\n", "list from 3"),
+            ("03) a\n", "list from 3"),
+            ("0. a\n", "list from 0"),
+            ("- a\n", "list"),
+            ("* 3\n", "list"),
+        ] {
+            assert_eq!(labels(source, "list"), [label], "{source:?}");
+        }
+    }
+
+    #[test]
+    fn every_thematic_break_has_one_label() {
+        assert_eq!(labels("a\n\n***\n\n_ _ _\n\n-----\n", "thematic_break"), ["---"; 3]);
+    }
+
+    #[test]
+    fn a_blank_line_more_is_no_change() {
+        let hash = |source: &str| {
+            serde_json::from_str::<SemanticNode>(&process_impl(source)).unwrap().structural_hash
+        };
+        for (source, more) in [
+            ("- a\n- b\n\nc\n", "- a\n- b\n\n\nc\n"),
+            ("> a\n\nb\n", "> a\n\n\nb\n"),
+            ("- a\n", "- a\n\n"),
+        ] {
+            assert!(labels(more, "block_continuation").is_empty());
+            assert_eq!(hash(source), hash(more), "{source:?}");
+        }
+        // The host needs them where they are the indent of a line of code.
+        assert!(!labels("> ```\n> a\n> ```\n", "block_continuation").is_empty());
     }
 
     #[test]
