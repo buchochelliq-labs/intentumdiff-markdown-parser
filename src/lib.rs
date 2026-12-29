@@ -179,6 +179,18 @@ fn label_for(node: &CstNode, lines: &[&str]) -> String {
             return cells.map(|cell| source_text(cell, lines)).collect::<Vec<_>>().join(" | ");
         }
         "html_block" | "link_reference_definition" => return source_text(node, lines),
+        // The first number of a list is shown on the page. The later ones are not read.
+        "list" => {
+            let first = node.children.first().and_then(|item| item.children.first());
+            let marker = first.map_or("", |marker| marker.text_or_empty()).trim();
+            let number = marker.trim_end_matches(['.', ')']).trim_start_matches('0');
+            return match number {
+                "" if marker.starts_with('0') => "list from 0".to_string(),
+                "1" => "list".to_string(),
+                _ if number.bytes().all(|b| b.is_ascii_digit()) && !number.is_empty() => format!("list from {number}"),
+                _ => "list".to_string(),
+            };
+        }
         "list_item" => {
             let text = inline_text(node).unwrap_or_else(|| node.node_type.clone());
             let has = |kind: &str| node.children.iter().any(|child| child.node_type == kind);
@@ -457,6 +469,21 @@ mod tests {
         assert_eq!(labels("- [ ] a\n- [X] b\n- c\n", "list_item"), ["[ ] a", "[x] b", "c"]);
         assert_eq!(labels("[a]: http://b\n  \"c\"\n", "link_reference_definition"), ["[a]: http://b \"c\""]);
         assert_eq!(labels("<div>\n  <b>x</b>\n</div>\n", "html_block"), ["<div> <b>x</b> </div>"]);
+    }
+
+    #[test]
+    fn a_list_is_labelled_with_a_first_number_other_than_one() {
+        for (source, label) in [
+            ("1. a\n2. b\n", "list"),
+            ("1. a\n1. b\n", "list"),
+            ("3. a\n4. b\n", "list from 3"),
+            ("03) a\n", "list from 3"),
+            ("0. a\n", "list from 0"),
+            ("- a\n", "list"),
+            ("* 3\n", "list"),
+        ] {
+            assert_eq!(labels(source, "list"), [label], "{source:?}");
+        }
     }
 
     #[test]
