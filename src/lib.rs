@@ -179,6 +179,8 @@ fn label_for(node: &CstNode, lines: &[&str]) -> String {
             return cells.map(|cell| source_text(cell, lines)).collect::<Vec<_>>().join(" | ");
         }
         "html_block" | "link_reference_definition" => return source_text(node, lines),
+        // `***`, `_ _ _` and `-----` are the same line across the page.
+        "thematic_break" => return "---".to_string(),
         // The first number of a list is shown on the page. The later ones are not read.
         "list" => {
             let first = node.children.first().and_then(|item| item.children.first());
@@ -484,6 +486,11 @@ mod tests {
         ] {
             assert_eq!(labels(source, "list"), [label], "{source:?}");
         }
+    }
+
+    #[test]
+    fn every_thematic_break_has_one_label() {
+        assert_eq!(labels("a\n\n***\n\n_ _ _\n\n-----\n", "thematic_break"), ["---"; 3]);
     }
 
     #[test]
